@@ -242,6 +242,8 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     });
     assert.equal(betaConfirm.canRecordQuota, true);
     assert.equal(betaConfirm.confirmedQuotaEmail, 'beta@example.com');
+    assert.equal(betaConfirm.switchPending, undefined);
+    assert.equal(betaConfirm.manualSwitchConfirmed, undefined);
 
     // 5. Switch back to alpha@example.com -> stops LS 5202 and atomically restores alpha envelope from local vault
     const alphaAcct = betaConfirm.accounts.find(a => a.email === 'alpha@example.com');
@@ -249,6 +251,7 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     const switched = await mgr.switchAccount('myserver', alphaAcct.id);
     assert.equal(switched.ok, true);
     assert.equal(switched.sshReconnectRequired, true);
+    assert.equal(switched.switchPending, true);
     assert.deepEqual(switched.stoppedLsPids, [5202]);
     assert.equal(remote.hostState.get('myserver').current.email, 'alpha@example.com');
 
@@ -260,6 +263,7 @@ test('createSshHostAccountsManager manages isolated per-host SSH accounts with e
     const wrongAfterSwitch = await mgr.syncActive('myserver', { email: 'beta@example.com', groups: [] }, { windowStartedAtMs: clock + 1 });
     assert.equal(wrongAfterSwitch.switchMismatch?.expectedEmail, 'alpha@example.com');
     assert.equal(wrongAfterSwitch.switchMismatch?.actualEmail, 'beta@example.com');
+    assert.equal(wrongAfterSwitch.manualSwitchConfirmed, undefined);
     assert.equal(wrongAfterSwitch.accounts.find(a => a.id === alphaAcct.id).hasCredential, false);
 
     // 6. Rename, disable, reorder, remove (deletes local vault slot)
@@ -352,12 +356,13 @@ test('backup, add and remove failures keep recoverable SSH accounts and retry th
   assert.equal((await restart.pickAutoSwitch('dev')).candidate.id, first.activeId);
 
   // Verify canAutoSwitch deferral receives credentialScopes and prevents auto-switch when busy
+  server.credentialScopes = ['a', 'b', 'c', 'd'].map(c => c.repeat(64));
   let seenScopes = null;
   const deferredPick = await restart.pickAutoSwitch('dev', '', {
     canAutoSwitch: async scopes => { seenScopes = scopes; return false; }
   });
   assert.equal(deferredPick.autoSwitchDeferred, true);
-  assert.deepEqual(seenScopes, ['a'.repeat(64)]);
+  assert.deepEqual(seenScopes, server.credentialScopes);
   const deferredSwitch = await restart.switchAccount('dev', first.activeId, {
     auto: true,
     canAutoSwitch: async () => false
@@ -432,8 +437,9 @@ test('native host isolates SSH quota samples and defers auto-switch when another
   const sshCalls = [];
   const clientsByEndpoint = new Map();
   const now = Date.now();
-  const serverScopes = ['a'.repeat(64)];
-  let aliasScopes = serverScopes;
+  const serverScopes = ['a', 'b', 'c', 'd'].map(c => c.repeat(64));
+  // Different token slots, shared credential-user-scope only.
+  let aliasScopes = ['e', 'f', '0', 'd'].map(c => c.repeat(64));
   let aliasBusy = true;
   let stop;
   try {
@@ -493,7 +499,7 @@ test('native host isolates SSH quota samples and defers auto-switch when another
                 return {
                   result: {
                     value: {
-                      ua: 'Mozilla/5.0 Antigravity/2.34.0',
+                      ua: 'Mozilla/5.0 Antigravity/2.34.0', isHub: true,
                       sshKind: (sshHost || isUnresolved) ? 'ssh' : '',
                       sshHost,
                       title: sshHost ? `Proj - Antigravity (SSH: ${sshHost})` : 'Antigravity'
@@ -574,7 +580,7 @@ test('native host isolates SSH quota samples and defers auto-switch when another
 
     const autoSwitch = { method: 'accounts.switch', accountId: 'ssh-a', auto: true };
     assert.equal((await rpc(sshClient, 8, autoSwitch)).autoSwitchDeferred, true);
-    aliasScopes = ['b'.repeat(64)];
+    aliasScopes = ['e'.repeat(64), 'f'.repeat(64)];
     assert.equal((await rpc(sshClient, 9, autoSwitch)).sshReconnectRequired, true);
     aliasScopes = serverScopes;
     aliasBusy = false;

@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { pathToFileURL } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import {
   injectDebugArg,
   removeDebugArg,
@@ -18,12 +19,16 @@ import {
   resolveMacSourceApp,
   manualLaunchCommand,
   shouldPromptPostUpdate,
+  shouldAutoRelaunchProxy,
   shouldAutoRelaunchMac,
   maybeAutoRelaunchMac,
   recordDebugPortReady,
   scheduleRelaunchWithDebugPort,
   verifyRelaunchStarted,
   isRemoteSshEnvironment,
+  hasMacDesktopAncestor,
+  MAC_DIRECT_LAUNCHER_BUNDLE_ID,
+  MAC_DIRECT_LAUNCHER_NAME,
   resolveLocalFilePath,
   resolveVerifiedLocalFilePath,
   isWindowsRunnableFile,
@@ -32,8 +37,11 @@ import {
   readLocalFileForAttach,
   parseFileUriAnchor,
   discoverOpenWithApps,
-  openFileWithApp
+  openFileWithApp,
+  resolveLaunchProxy
 } from '../lib/launcher.mjs';
+import { inspectProxyRuntime } from '../lib/proxy.mjs';
+import { validateRelaunchJob } from '../lib/relaunch-worker.mjs';
 import { startSidecarWebUi, renderAuxPaneHtml } from '../lib/sidecar-ui.mjs';
 
 test('injectDebugArg and removeDebugArg preserve user arguments and avoid duplicates', () => {
@@ -83,6 +91,7 @@ test('macOS removes legacy duplicate launcher app, auto-relaunches with circuit 
     const legacyApp = join(home, 'Applications', 'Antigravity (Powertools).app');
     mkdirSync(join(legacyApp, 'Contents', 'MacOS'), { recursive: true });
     writeFileSync(join(legacyApp, 'Contents', 'MacOS', 'launcher'), '#!/bin/sh\n', 'utf8');
+    writeFileSync(join(legacyApp, 'Contents', 'Info.plist'), `<key>CFBundleIdentifier</key><string>${MAC_DIRECT_LAUNCHER_BUNDLE_ID}</string>`);
 
     // configureLaunchers on macOS no longer creates a duplicate .app and cleans up legacy ones
     const res = configureLaunchers({ home, dataDir, platform: 'darwin', sandbox: true });
@@ -142,6 +151,107 @@ test('macOS removes legacy duplicate launcher app, auto-relaunches with circuit 
   }
 });
 
+test('macOS configure and restore only remove owned launcher bundles directly in Applications', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-launcher-ownership-'));
+  try {
+    for (const operation of [configureLaunchers, restoreLaunchers]) {
+      const home = join(root, operation.name);
+      const dataDir = join(home, 'data');
+      const apps = join(home, 'Applications');
+      const owned = join(apps, MAC_DIRECT_LAUNCHER_NAME);
+      const outside = join(home, 'Documents', MAC_DIRECT_LAUNCHER_NAME);
+      const nested = join(apps, 'backups', MAC_DIRECT_LAUNCHER_NAME);
+      const otherApp = join(apps, 'Other.app');
+      const directory = join(home, 'Documents', 'files');
+      const linkedDir = join(apps, 'linked');
+      for (const path of [owned, outside, nested, otherApp]) {
+        mkdirSync(join(path, 'Contents', 'Resources'), { recursive: true });
+        writeFileSync(join(path, 'Contents', 'Resources', '.agy-powertools-launcher'), MAC_DIRECT_LAUNCHER_BUNDLE_ID);
+      }
+      mkdirSync(directory);
+      symlinkSync(join(home, 'Documents'), linkedDir, 'junction');
+      mkdirSync(dataDir);
+      const stateFile = join(dataDir, 'launcher-state.json');
+      const survivors = [outside, nested, otherApp, directory, linkedDir, join(linkedDir, MAC_DIRECT_LAUNCHER_NAME)];
+      const writeState = () => writeFileSync(stateFile, JSON.stringify({ macApps: [null, 42, ...survivors], macDirectLauncherAppPath: outside }));
+      const run = () => (operation({ home, dataDir, platform: 'darwin', sandbox: true }));
+      writeState();
+      const result = run();
+      assert.deepEqual(result.removedLegacyMacApps ?? result.restored, [owned]);
+      assert.equal(existsSync(owned), false);
+      for (const path of survivors) assert.equal(existsSync(path), true, path);
+
+      writeState();
+      symlinkSync(outside, owned, 'junction');
+      const linked = run();
+      assert.deepEqual(linked.removedLegacyMacApps ?? linked.restored, []);
+      assert.equal(existsSync(owned), true);
+      assert.equal(existsSync(outside), true);
+
+      rmSync(owned, { recursive: true });
+      mkdirSync(owned);
+      writeState();
+      const unowned = run();
+      assert.deepEqual(unowned.removedLegacyMacApps ?? unowned.restored, []);
+      assert.equal(existsSync(owned), true);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Windows default open blocks runnable paths with trailing dots, spaces and NTFS streams', async () => {
+  const paths = ['file.exe.', 'file.BAT ', 'file.cmd. .', 'file.exe::$DATA', 'document.txt:stream', 'document.txt:stream:$DATA'];
+  for (const path of paths) {
+    assert.equal(isWindowsRunnableFile(`C:/Folder/${path}`), true, path);
+    await assert.rejects(() => openLocalFile(`file:///C:/Folder/${encodeURIComponent(path)}`, {
+      platform: 'win32',
+      exists: () => true,
+      stat: () => ({ isDirectory: () => false }),
+      spawnProcess() { assert.fail('must not spawn'); }
+    }), /可能直接执行/);
+  }
+  for (const path of ['C:/Folder/document.txt', 'C:/Folder/document.txt. ', 'C:document.txt', '\\\\?\\C:\\Folder\\document.txt']) {
+    assert.equal(isWindowsRunnableFile(path), false, path);
+  }
+});
+
+test('Windows batch editor quotes both paths and preserves the argument through cmd.exe', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-editor-spaces-'));
+  try {
+    const bin = join(root, 'Editor Bin');
+    const file = join(root, 'Target File.txt');
+    mkdirSync(bin);
+    writeFileSync(file, '');
+    for (const ext of ['cmd', 'bat']) {
+      const editor = join(bin, `code.${ext}`);
+      const received = join(bin, 'received.txt');
+      writeFileSync(editor, '@echo off\r\n> "%~dp0received.txt" echo(%~1\r\n');
+      let calls = 0;
+      await openFileWithApp(pathToFileURL(file).href, 'vscode', {
+        home: root, platform: 'win32', env: { ...process.env, PATH: bin },
+        exists: path => path === editor || path === file,
+        spawnProcess(command, args, options) {
+          calls += 1;
+          assert.deepEqual(args, ['/d', '/s', '/c', `""${editor}" "${file}""`]);
+          assert.equal(options.windowsVerbatimArguments, true);
+          if (process.platform === 'win32') {
+            const child = spawnSync(command, args, { ...options, detached: false });
+            assert.ifError(child.error);
+            assert.equal(child.status, 0);
+            assert.equal(readFileSync(received, 'utf8').trim(), file);
+          }
+        }
+      });
+      assert.equal(calls, 1);
+      rmSync(editor);
+      rmSync(received, { force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Windows .lnk shortcuts targeting Antigravity.exe are updated and restored without touching unrelated shortcuts', { skip: process.platform !== 'win32' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-launcher-win-'));
   try {
@@ -170,6 +280,78 @@ test('Windows .lnk shortcuts targeting Antigravity.exe are updated and restored 
     const restored = restoreLaunchers({ home, dataDir, platform: 'win32', sandbox: true });
     assert.deepEqual(restored.restored, [agyLnk]);
     assert.equal(readArgs(agyLnk), '--wsl-distro=Ubuntu');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Linux 2.42.0 antigravity-app executable and desktop entry are discovered', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-linux-app-'));
+  try {
+    const appRoot = join(root, 'Antigravity');
+    const binDir = join(appRoot, 'resources', 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const exe = join(appRoot, 'antigravity-app'), lsExe = join(binDir, 'language_server_linux_x64');
+    writeFileSync(exe, ''); writeFileSync(lsExe, '');
+    assert.equal(resolveAntigravityExecutable({ platform: 'linux', env: { ANTIGRAVITY_AGENTAPI_EXE: lsExe }, home: root, execPath: '' }), exe);
+    assert.equal(resolveAntigravityExecutable({ platform: 'linux', env: {}, home: root, execPath: exe }), exe);
+
+    const home = join(root, 'home'), dataDir = join(root, 'data'), sysApps = join(root, 'sys-apps');
+    mkdirSync(sysApps, { recursive: true });
+    writeFileSync(join(sysApps, 'antigravity-app.desktop'), `[Desktop Entry]\nExec="${exe}" %U\n`);
+    const created = configureLaunchers({ home, dataDir, platform: 'linux', sandbox: true, systemApplicationsDir: sysApps });
+    const userApps = join(home, '.local', 'share', 'applications');
+    const userFile = join(userApps, 'antigravity-app.desktop');
+    assert.deepEqual(created.updated, [userFile]);
+    assert.equal(readFileSync(userFile, 'utf8'), `[Desktop Entry]\nExec="${exe}" --remote-debugging-port=0 %U\n`);
+    restoreLaunchers({ home, dataDir, platform: 'linux', sandbox: true });
+    assert.equal(existsSync(userFile), false);
+
+    // Fallback restore without launcher-state.json unpatches both antigravity-app.desktop and antigravity.desktop without duplicates.
+    const legacyUserFile = join(userApps, 'antigravity.desktop');
+    mkdirSync(userApps, { recursive: true });
+    writeFileSync(userFile, `[Desktop Entry]\nExec="${exe}" --remote-debugging-port=0 %U\n`);
+    writeFileSync(legacyUserFile, `[Desktop Entry]\nExec="/opt/Antigravity/antigravity" --remote-debugging-port=0 %U\n`);
+    const fallbackRestored = restoreLaunchers({ home, dataDir, platform: 'linux', sandbox: true });
+    assert.deepEqual(fallbackRestored.restored, [userFile, legacyUserFile]);
+    assert.equal(readFileSync(userFile, 'utf8'), `[Desktop Entry]\nExec="${exe}" %U\n`);
+    assert.equal(readFileSync(legacyUserFile, 'utf8'), `[Desktop Entry]\nExec="/opt/Antigravity/antigravity" %U\n`);
+
+    // Duplicate entries in state.desktopEntries are deduplicated on restore.
+    mkdirSync(dataDir, { recursive: true });
+    writeFileSync(userFile, `[Desktop Entry]\nExec="${exe}" --remote-debugging-port=0 %U\n`);
+    writeFileSync(join(dataDir, 'launcher-state.json'), JSON.stringify({
+      desktopEntries: [
+        { path: userFile, mode: 'patched' },
+        { path: userFile, mode: 'patched' }
+      ]
+    }));
+    const dedupedRestored = restoreLaunchers({ home, dataDir, platform: 'linux', sandbox: true });
+    assert.deepEqual(dedupedRestored.restored, [userFile]);
+    assert.equal(readFileSync(userFile, 'utf8'), `[Desktop Entry]\nExec="${exe}" %U\n`);
+
+    // discoverOpenWithApps recognizes antigravity-app in standard paths and PATH, while keeping legacy antigravity fallback.
+    const appFromUsrBin = discoverOpenWithApps({
+      platform: 'linux', env: { PATH: '' }, home: '/mock/home',
+      exists: p => p === '/usr/bin/antigravity-app' || p === '/usr/bin/antigravity',
+      readdir: () => []
+    }).find(a => a.id === 'antigravity');
+    assert.equal(appFromUsrBin?.command, '/usr/bin/antigravity-app');
+
+    const pathAppBin = join('/mock/bin', 'antigravity-app');
+    const appFromPath = discoverOpenWithApps({
+      platform: 'linux', env: { PATH: '/mock/bin' }, home: '/mock/home',
+      exists: p => p === pathAppBin,
+      readdir: () => []
+    }).find(a => a.id === 'antigravity');
+    assert.equal(appFromPath?.command, pathAppBin);
+
+    const legacyFromUsrBin = discoverOpenWithApps({
+      platform: 'linux', env: { PATH: '' }, home: '/mock/home',
+      exists: p => p === '/usr/bin/antigravity',
+      readdir: () => []
+    }).find(a => a.id === 'antigravity');
+    assert.equal(legacyFromUsrBin?.command, '/usr/bin/antigravity');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -233,6 +415,140 @@ test('executable discovery, post-update prompt guards, and relaunch scheduling p
   }
 });
 
+function macRelaunchTestShell() {
+  const shell = process.platform === 'win32' ? 'sh' : '/bin/sh';
+  return spawnSync(shell, ['-c', 'test -x /usr/bin/awk']).status === 0 ? shell : '';
+}
+
+// Starting processes is slow in Git Bash, so the simulated runs wait fewer rounds than the real script.
+function shortenRelaunchWaits(script) {
+  const short = script.replace(/\$i -lt (\d+) \]/g, (_, rounds) => `$i -lt ${rounds > 20 ? 4 : 2} ]`);
+  assert.notEqual(short, script);
+  return short;
+}
+
+function stubMacRelaunchScript(script, setup) {
+  const syncScript = script.replace(/\)\s*<\/dev\/null >\/dev\/null 2>&1 &$/, ')');
+  assert.notEqual(syncScript, script);
+  // By default every process keeps one start time and belongs to launchd.
+  const identities = 'fake_identities() { fake_ps | sed "s/^ *\\([0-9]*\\) .*/\\1 1 Mon Dec 29 10:00:00 2026/"; }';
+  return `${identities}\n${setup}\n${shortenRelaunchWaits(syncScript)
+    .replaceAll('/bin/ps -axww -o pid=,ppid=,lstart=', 'fake_identities')
+    .replaceAll('/bin/ps ', 'fake_ps ')
+    .replaceAll('/usr/bin/open ', 'fake_open ')
+    .replaceAll(/\bkill -/g, 'fake_kill -')}`;
+}
+
+test('macOS account switches restore after shutdown, acknowledge only a successful launch, and block competing relaunches', t => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-switch-mac-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const appBundle = join(root, 'Antigravity.app');
+  const profile = join(root, 'profile');
+  const dataDir = join(root, 'data');
+  const pluginDir = join(root, 'plugin');
+  const agentBin = join(appBundle, 'Contents', 'Resources', 'bin');
+  for (const dir of [profile, dataDir, agentBin, join(pluginDir, 'lib')]) mkdirSync(dir, { recursive: true });
+  const lsExe = join(agentBin, 'language_server');
+  writeFileSync(lsExe, '');
+  const options = {
+    platform: 'darwin', home: root, dataDir, pluginDir,
+    env: { ANTIGRAVITY_AGENTAPI_EXE: lsExe, AGY_SWITCH_FAILURE_REASON: 'unexpected' },
+    onboardingSync: { email: 'beta@example.test', isGcpTos: true }, profileDir: profile,
+    credentialSwitch: {
+      accountId: 'acct-00000002', expectedEmail: 'beta@example.test', expectedHash: '0123456789ab',
+      switchId: 'c23a61d2-ae25-4ea9-b900-f3941f4ba516'
+    }
+  };
+  let captured;
+  const spawnProcess = (command, args, opts) => { captured = { command, args, env: opts.env }; return { unref() {} }; };
+  // Missing worker fails closed with invalid-switch-worker rather than raw ENOENT
+  assert.throws(() => scheduleRelaunchWithDebugPort({ ...options, spawnProcess }), /invalid-switch-worker/);
+
+  const worker = join(pluginDir, 'lib', 'mac-switch-worker.mjs');
+  writeFileSync(worker, `import { appendFileSync } from 'node:fs';
+const phase = process.argv[2];
+appendFileSync(process.env.TRACE_FILE, phase + (process.env.AGY_SWITCH_FAILURE_REASON || '') + '\\n');
+if (phase === 'restore') process.exitCode = Number(process.env.RESTORE_STATUS || 0);
+`);
+  assert.throws(() => scheduleRelaunchWithDebugPort({ ...options, credentialSwitch: {}, spawnProcess }), /invalid-credential-switch/);
+  assert.throws(() => scheduleRelaunchWithDebugPort({ ...options, onboardingSync: { email: 'other@example.test' }, spawnProcess }), /invalid-onboarding/);
+  assert.equal(scheduleRelaunchWithDebugPort({ ...options, spawnProcess }).scheduled, true);
+  assert.equal(captured.env.AGY_SWITCH_ID, options.credentialSwitch.switchId);
+  assert.equal(captured.env.AGY_SWITCH_EMAIL, options.credentialSwitch.expectedEmail);
+  assert.equal(captured.env.AGY_ONBOARDING_EMAIL, options.credentialSwitch.expectedEmail);
+  assert.equal(captured.env.AGY_SWITCH_FAILURE_REASON, undefined);
+  assert.equal(captured.command, '/bin/sh');
+  const script = captured.args[1];
+  assert.ok(script.includes('/bin/ps -axww -o pid=,comm='));
+  assert.ok(!script.includes('/bin/ps -axo'));
+  assert.ok(!script.includes('pid=,args='));
+  assert.match(script, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
+  assert.ok(script.indexOf('kill -TERM $main_pids') < script.indexOf('switch_worker restore'));
+  assert.ok(!script.includes('agy.onboarding.lastLoginUsername'));
+  assert.ok(!script.includes(options.credentialSwitch.expectedEmail));
+
+  // Pending macOS deferred switch must block competing cold-start / proxy / mac auto-relaunches
+  const now = Date.now();
+  writeFileSync(join(dataDir, 'accounts.json'), JSON.stringify({
+    pendingSwitch: { switchId: options.credentialSwitch.switchId, targetId: 'acct-00000002', targetEmail: 'beta@example.test', atMs: now }
+  }));
+  const blocked = scheduleRelaunchWithDebugPort({
+    platform: 'darwin', home: root, dataDir, env: { ANTIGRAVITY_AGENTAPI_EXE: lsExe }, spawnProcess
+  });
+  assert.equal(blocked.scheduled, false);
+  assert.equal(blocked.reason, 'account-switch-pending');
+  assert.equal(shouldAutoRelaunchProxy({
+    dataDir, platform: 'darwin', env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41001' },
+    enabled: true, proxyEnabled: true, proxyUrl: 'http://127.0.0.1:7890', runtimeProxyReason: 'not-applied', now
+  }).reason, 'account-switch-pending');
+  assert.equal(shouldAutoRelaunchMac({
+    dataDir, platform: 'darwin', env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:41001' },
+    enabled: true, macAutoRelaunch: true, now
+  }).reason, 'account-switch-pending');
+
+  const shell = macRelaunchTestShell();
+  if (shell) {
+    const syntax = spawnSync(shell, ['-n', '-c', script], { encoding: 'utf8' });
+    assert.equal(syntax.status, 0, syntax.stderr);
+    const harness = stubMacRelaunchScript(script, `
+fake_ps() {
+  if [ -n "$PS_FAILS" ]; then return 1; fi
+  printf '%s /bin/sh\n' "$$"
+  if [ -n "$REOPENED" ]; then printf '99900%s %s/Contents/MacOS/Antigravity\n' "$((1 + waited))" "$target"; fi
+  if [ -n "$LATE_WRITER" ] && [ -s "$TRACE_FILE" ]; then
+    printf '999001 %s/Contents/MacOS/Antigravity\n' "$target"
+  fi
+}
+waited=0
+fake_kill() { echo "kill $*" >> "$TRACE_FILE"; return 1; }
+sleep() { waited=1; }
+fake_open() {
+  test "$1" = -a || return 3
+  test -z "$AGY_SWITCH_EMAIL$AGY_SWITCH_HASH$AGY_ONBOARDING_EMAIL$AGY_RELAUNCH_TARGET" || return 3
+  echo open >> "$TRACE_FILE"
+  test -z "$FAIL_OPEN"
+}`);
+    const cases = [
+      [{}, 0, ['restore', 'open', 'launched']],
+      [{ RESTORE_STATUS: '1' }, 1, ['restore', 'open']],
+      [{ RESTORE_STATUS: '2' }, 2, ['restore']],
+      [{ FAIL_OPEN: '1' }, 1, ['restore', 'open', 'failedlaunch-failed']],
+      [{ LATE_WRITER: '1' }, 1, ['restore', 'failedlaunch-failed']],
+      // A window opened during the drain is left alone and no credential is written.
+      [{ REOPENED: '1' }, 1, ['kill -TERM 999001', 'failedwriters-still-running']],
+      [{ PS_FAILS: '1' }, 1, ['failedprocess-list-unavailable']]
+    ];
+    for (const [index, [flags, status, phases]] of cases.entries()) {
+      const traceFile = join(root, `${index}.log`);
+      const run = spawnSync(shell, ['-c', harness], {
+        env: { ...process.env, ...captured.env, ...flags, TRACE_FILE: traceFile }, encoding: 'utf8', timeout: 10_000
+      });
+      assert.equal(run.status, status, run.stderr);
+      assert.deepEqual(readFileSync(traceFile, 'utf8').trim().split('\n'), phases);
+    }
+  }
+});
+
 test('macOS relaunch script uses staged graceful shutdown, monitors full Contents/ tree, scrubs env, and omits -n (Issue #128)', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-relaunch-mac-'));
   try {
@@ -277,13 +593,17 @@ test('macOS relaunch script uses staged graceful shutdown, monitors full Content
 
     const script = spawned[0].args[1];
     assert.ok(script.includes("trap '' HUP TERM"));
-    assert.ok(script.includes('/bin/ps -axo pid=,args='));
+    assert.ok(script.includes('/bin/ps -axww -o pid=,comm='));
+    assert.ok(!script.includes('/bin/ps -axo'));
+    assert.ok(!script.includes('pid=,args='));
+    assert.ok(script.includes('tolower('));
+    assert.match(script, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
     assert.ok(script.includes('-v self="$$"'));
     assert.ok(script.includes('pid != self'));
-    assert.ok(script.includes('main_pids=$(bundle_pids "$AGY_RELAUNCH_TARGET/Contents/MacOS/")'));
+    assert.ok(script.indexOf('main_pids=$(') < script.indexOf('kill -TERM'));
     assert.ok(script.includes('if [ -n "$main_pids" ]; then kill -TERM $main_pids >/dev/null 2>&1 || true; fi'));
-    assert.ok(script.includes('$AGY_RELAUNCH_TARGET/Contents/'));
-    assert.ok(script.includes('while [ $i -lt 40 ] && bundle_alive; do sleep 0.25;'));
+    assert.ok(script.includes('"/Contents/"'));
+    assert.ok(script.includes('while [ $i -lt 40 ] && app_alive; do sleep 0.25;'));
     assert.ok(script.includes('sleep 1.0'));
     assert.ok(!script.includes('pgrep -f'));
     assert.ok(!script.includes('osascript'));
@@ -302,6 +622,8 @@ test('macOS relaunch script uses staged graceful shutdown, monitors full Content
       spawnProcess(cmd, args, opts) { proxySpawned.push({ cmd, args, opts }); return { unref() {} }; }
     });
     const proxyScript = proxySpawned[0].args[1];
+    assert.ok(proxyScript.includes('/bin/ps -axww -o pid=,comm='));
+    assert.match(proxyScript, /\(\n[\s\S]+\n\) <\/dev\/null >\/dev\/null 2>&1 &$/);
     assert.ok(!proxyScript.includes('/usr/bin/open -n'));
     assert.ok(proxyScript.includes('/usr/bin/open -a "$target" "$@" --args --remote-debugging-port=0'));
     assert.ok(proxyScript.includes('|| /usr/bin/open -a "$target" --args --remote-debugging-port=0'));
@@ -318,6 +640,127 @@ test('macOS relaunch script uses staged graceful shutdown, monitors full Content
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// Rows are [pid, start, first tick, signal that ends it, kind, parent]; every sleep in the script is one tick.
+function relaunchTimelineShell(rows, commands) {
+  return `
+tick=0; gone=" "
+each_row() {
+  action=$*
+  for row in ${rows.map(([pid, start, from, dies, kind, parent = 1]) => [pid, parent, start, from, dies, kind].join(':')).join(' ')}; do
+    IFS=:; set -- $row; unset IFS
+    pid=$1; parent=$2; start=$3; from=$4; dies=$5; kind=$6
+    [ "$tick" -ge "$from" ] || continue
+    case "$gone" in *" $pid@$start "*) continue ;; esac
+    $action
+  done
+}
+show_command() {
+  case "$kind" in
+${Object.entries(commands).map(([kind, command]) => `    ${kind}) printf '%s %s\\n' "$pid" "${command}" ;;`).join('\n')}
+  esac
+}
+show_identity() { printf '%s %s %s\n' "$pid" "$parent" "$start"; }
+show_stat() { printf '%s (a) b) S %s 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 %s 21\n' "$pid" "$parent" "$start"; }
+end_row() {
+  [ "$pid" = "$1" ] || return 0
+  if [ "$dies" = "$2" ] || [ "$2" = -KILL ]; then gone="$gone$pid@$start "; fi
+}
+fake_ps() { echo "1 /sbin/init"; case "$*" in *pid=*) each_row show_command ;; *) each_row show_command | sed 's/^[0-9]* //' ;; esac; }
+fake_identities() { echo "1 0 boot"; each_row show_identity; }
+fake_stat() { each_row show_stat; }
+fake_kill() {
+  signal=$1; shift
+  echo "$signal" $(printf '%s\n' "$@" | sort) >> "$TRACE_FILE"
+  for victim in "$@"; do each_row end_row "$victim" "$signal"; done
+}
+sleep() { tick=$((tick+1)); }
+`;
+}
+
+const relaunchTimelines = [
+  { name: 'relaunches after the old app exits', rows: [[101, 'old', 0, '-TERM', 'main']], trace: ['-TERM 101', 'open'] },
+  { name: 'leaves a window opened during the wait alone', rows: [[101, 'old', 0, '-TERM', 'main'], [102, 'old', 0, '-TERM', 'helper'], [201, 'new', 1, '', 'main'], [202, 'new', 1, '', 'helper', 201]],
+    trace: ['-TERM 101'], status: 1 },
+  { name: 'recognizes a new window that reuses the old PID', rows: [[101, 'old', 0, '-TERM', 'main'], [102, 'old', 0, '-TERM', 'helper'], [101, 'new', 1, '', 'main']],
+    trace: ['-TERM 101'], status: 1 },
+  { name: 'does not escalate once a window opens after the second TERM', rows: [[101, 'old', 0, '-TERM', 'main'], [102, 'old', 0, '-KILL', 'helper'], [201, 'new', 5, '', 'main']],
+    trace: ['-TERM 101', '-TERM 102'], status: 1 },
+  { name: 'cleans up what the old app started while closing', rows: [[101, 'old', 0, '-TERM', 'main'], [102, 'old', 0, '-KILL', 'server'], [103, 'late', 2, '-TERM', 'sidecar', 102], [104, 'late', 2, '-TERM', 'helper']],
+    trace: ['-TERM 101', '-TERM 102 103 104', '-KILL 102', 'open'] }
+];
+
+test('macOS relaunch only stops the app it replaces, never a window opened meanwhile (Issue #934)', async t => {
+  const shell = macRelaunchTestShell();
+  if (!shell) return t.skip('POSIX shell and awk required');
+  const root = mkdtempSync(join(tmpdir(), 'agy-mac-reopened-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binDir = join(root, 'Antigravity Test.app', 'Contents', 'Resources', 'bin');
+  mkdirSync(binDir, { recursive: true });
+  const lsExe = join(binDir, 'language_server');
+  writeFileSync(lsExe, '');
+  let captured;
+  scheduleRelaunchWithDebugPort({
+    home: root, platform: 'darwin', env: { ANTIGRAVITY_AGENTAPI_EXE: lsExe },
+    spawnProcess(_command, args, opts) { captured = { script: args[1], env: opts.env }; return { unref() {} }; }
+  });
+  for (const [index, { name, rows, trace, status = 0 }] of relaunchTimelines.entries()) {
+    await t.test(name, () => {
+      const traceFile = join(root, `${index}.log`);
+      const harness = stubMacRelaunchScript(captured.script, `${relaunchTimelineShell(rows, {
+        main: '$target/Contents/MacOS/Antigravity',
+        sidecar: '$target/Contents/MacOS/Antigravity',
+        server: '$target/Contents/Resources/bin/language_server',
+        helper: '$target/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper'
+      })}
+fake_open() { echo open >> "$TRACE_FILE"; }`);
+      const run = spawnSync(shell, ['-c', harness], {
+        env: { ...process.env, ...captured.env, TRACE_FILE: traceFile }, encoding: 'utf8', timeout: 120_000
+      });
+      assert.ifError(run.error);
+      assert.deepEqual(readFileSync(traceFile, 'utf8').trimEnd().split('\n'), trace, run.stderr);
+      assert.equal(run.status, status, run.stderr);
+    });
+  }
+});
+
+test('Linux relaunch only stops the app it replaces, never a window opened meanwhile (Issue #934)', async t => {
+  const shell = macRelaunchTestShell();
+  if (!shell) return t.skip('POSIX shell and awk required');
+  const root = mkdtempSync(join(tmpdir(), 'agy-linux-reopened-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const exe = join(root, 'antigravity');
+  writeFileSync(exe, '');
+  const target = '/opt/Antigravity/antigravity';
+  let captured;
+  scheduleRelaunchWithDebugPort({
+    home: root, platform: 'linux', env: { APPIMAGE: exe },
+    spawnProcess(_command, args, opts) { captured = { script: args[1], env: opts.env }; return { unref() {} }; }
+  });
+  for (const [index, { name, rows, trace, status = 0 }] of relaunchTimelines.entries()) {
+    await t.test(name, () => {
+      const traceFile = join(root, `${index}.log`);
+      const harness = `${relaunchTimelineShell(rows, {
+        main: '$target', sidecar: '$target main.mjs', server: '$target --type=utility', helper: '$target --type=renderer'
+      })}
+target="$AGY_RELAUNCH_TARGET"
+fake_nohup() { echo open >> "$TRACE_FILE"; }
+${shortenRelaunchWaits(captured.script)
+        .replaceAll('cat /proc/[0-9]*/stat', 'fake_stat')
+        .replaceAll(/\bps -eo /g, 'fake_ps ')
+        .replaceAll(/\bkill -/g, 'fake_kill -')
+        .replaceAll(/^nohup /gm, 'fake_nohup ')}
+wait`;
+      const run = spawnSync(shell, ['-c', harness], {
+        env: { ...process.env, ...captured.env, AGY_RELAUNCH_TARGET: target, AGY_RELAUNCH_REAL: target, TRACE_FILE: traceFile },
+        encoding: 'utf8', timeout: 120_000
+      });
+      assert.ifError(run.error);
+      assert.deepEqual(readFileSync(traceFile, 'utf8').trimEnd().split('\n'), trace, run.stderr);
+      assert.equal(run.status, status, run.stderr);
+    });
   }
 });
 
@@ -338,7 +781,7 @@ test('Linux relaunch script protects against HUP/TERM and matches executable via
     assert.equal(res.target, exe);
     const script = spawned[0].args[1];
     assert.ok(script.includes("trap '' HUP TERM"));
-    assert.ok(script.includes('ps -eo args='));
+    assert.ok(script.includes('ps -eo pid=,args='));
     assert.ok(!script.includes('pgrep -f'));
     assert.ok(script.includes('--remote-debugging-port=0'));
     if (process.platform !== 'win32') {
@@ -531,7 +974,9 @@ test('openLocalFile dispatches platform commands and blocks runnable Windows fil
     writeFileSync(script, 'console.log(1)', 'utf8');
     const calls = [];
     const fakeSpawn = (cmd, args, opts) => {
-      calls.push({ cmd, args, opts });
+      assert.equal(opts.env?.ELECTRON_RUN_AS_NODE, undefined);
+      const { env: _env, ...restOpts } = opts;
+      calls.push({ cmd, args, opts: restOpts });
       return { unref() {} };
     };
 
@@ -539,7 +984,7 @@ test('openLocalFile dispatches platform commands and blocks runnable Windows fil
     await openLocalFile(pathToFileURL(doc).href, { action: 'reveal', platform: 'win32', spawnProcess: fakeSpawn });
     await openLocalFile(pathToFileURL(commaFile).href, { action: 'reveal', platform: 'win32', spawnProcess: fakeSpawn });
     await openLocalFile(pathToFileURL(doc).href, { action: 'reveal', platform: 'darwin', spawnProcess: fakeSpawn });
-    await openLocalFile(pathToFileURL(doc).href, { action: 'reveal', platform: 'linux', spawnProcess: fakeSpawn });
+    await openLocalFile(pathToFileURL(doc).href, { action: 'reveal', platform: 'linux', env: {}, spawnProcess: fakeSpawn });
     await openLocalFile(pathToFileURL(script).href, { action: 'reveal', platform: 'win32', spawnProcess: fakeSpawn });
 
     assert.deepEqual(calls[0], { cmd: 'explorer.exe', args: [doc], opts: { detached: true, stdio: 'ignore' } });
@@ -603,7 +1048,7 @@ test('openLocalFile dispatches platform commands and blocks runnable Windows fil
 test('copyLocalFile runs asynchronously across platforms with safe URI encoding', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-copy-file-'));
   try {
-    const file = join(dir, 'shot #1.png');
+    const file = join(dir, "测试 繁體 #1 '$ &.png");
     writeFileSync(file, 'png', 'utf8');
     const fileUri = pathToFileURL(file).href;
     const calls = [];
@@ -631,13 +1076,68 @@ test('copyLocalFile runs asynchronously across platforms with safe URI encoding'
     assert.equal(calls[0].args.includes('-ExecutionPolicy'), false);
     assert.equal(calls[0].opts.env.AGY_CLIPBOARD_PATH, file);
     assert.equal(calls[1].cmd, 'osascript');
-    assert.equal(calls[1].opts.env.AGY_CLIPBOARD_PATH, file);
+    const { args, opts } = calls[1];
+    assert.deepEqual(args.slice(0, 3), ['-l', 'JavaScript', '-e']);
+    assert.deepEqual(args.slice(4), ['--', file]);
+    assert.deepEqual(opts.env, {});
+    assert.ok(calls.every(call => !call.opts.shell));
+    const events = [];
+    const fileUrl = {};
+    let canWrite = true;
+    const run = runInNewContext(args[3] + '\nrun', {
+      ObjC: { import: name => events.push(name) },
+      $: {
+        NSPasteboard: { generalPasteboard: {
+          get clearContents() { events.push('clear'); },
+          writeObjects(objects) {
+            assert.deepEqual(objects, [fileUrl]);
+            events.push('write');
+            return canWrite;
+          }
+        } },
+        NSURL: { fileURLWithPath(path) { assert.equal(path, file); return fileUrl; } },
+        NSArray: { arrayWithObject: object => [object] }
+      }
+    });
+    run(args.slice(5));
+    assert.deepEqual(events, ['AppKit', 'clear', 'write']);
+    canWrite = false;
+    assert.throws(() => run(args.slice(5)), /Could not write the file to the pasteboard/);
     assert.equal(calls[2].cmd, 'wl-copy');
     assert.equal(calls[3].cmd, 'xclip');
     assert.equal(calls[3].stdin, `${pathToFileURL(file).href}\n`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('copyLocalFile on macOS surfaces launch errors, failed writes, and timeouts', async () => {
+  const uri = pathToFileURL(join(tmpdir(), '测试.pdf')).href;
+  const copy = (spawnProcess, timeoutMs) => copyLocalFile(uri, {
+    platform: 'darwin', exists: () => true, spawnProcess, timeoutMs
+  });
+  await assert.rejects(copy(() => { throw new Error('osascript unavailable'); }), /osascript unavailable/);
+  await assert.rejects(copy(() => {
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    queueMicrotask(() => {
+      child.stderr.emit('data', 'Could not write the file to the pasteboard\n');
+      child.emit('close', 1);
+    });
+    return child;
+  }), /Could not write the file to the pasteboard$/);
+  await assert.rejects(copy(() => {
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('close', null, 'SIGTERM'));
+    return child;
+  }), /复制文件失败/);
+  let killed = false;
+  await assert.rejects(copy(() => {
+    const child = new EventEmitter();
+    child.kill = () => { killed = true; };
+    return child;
+  }, 5), /操作超时/);
+  assert.equal(killed, true);
 });
 
 test('isRemoteSshEnvironment detects headless SSH remote hosts without false positives on local desktop', () => {
@@ -648,6 +1148,46 @@ test('isRemoteSshEnvironment detects headless SSH remote hosts without false pos
   assert.equal(isRemoteSshEnvironment({ platform: 'win32', env: { SSH_CONNECTION: '1.2.3.4 22' } }), false);
   const html = renderAuxPaneHtml({ version: '2.12.8', language: 'zh-CN' });
   assert.ok(html.includes('当前处于 SSH 远端模式'));
+});
+
+test('macOS desktop ancestry distinguishes inherited SSH variables from remote hosts', () => {
+  for (const variable of ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']) {
+    const env = { [variable]: 'present' };
+    assert.equal(isRemoteSshEnvironment({ platform: 'darwin', env, desktopAncestor: () => true }), false);
+    assert.equal(isRemoteSshEnvironment({ platform: 'darwin', env, desktopAncestor: () => false }), true);
+    assert.equal(isRemoteSshEnvironment({ platform: 'darwin', env: { ...env, ANTIGRAVITY_VSCODE_HOST: '1' }, desktopAncestor: () => true }), true);
+    assert.equal(isRemoteSshEnvironment({ platform: 'linux', env, desktopAncestor: () => true }), true);
+  }
+  assert.equal(isRemoteSshEnvironment({ platform: 'darwin', env: {}, desktopAncestor: () => { throw Error('unexpected lookup'); } }), false);
+  assert.equal(isRemoteSshEnvironment({ platform: 'darwin', env: { SSH_CLIENT: '1' }, wsl: true, desktopAncestor: () => true }), false);
+});
+
+test('macOS desktop ancestor lookup follows parents and fails closed', () => {
+  const processes = { 10: '9 /some/helper', 9: '1 /Applications/Antigravity.app/Contents/MacOS/Antigravity' };
+  const runPs = (command, args) => ({ status: 0, stdout: processes[args[1]] || '' });
+  assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs }), true);
+  assert.equal(hasMacDesktopAncestor({ parentPid: 11, runPs }), false);
+  assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs: () => ({ status: 0, stdout: '10 /other' }) }), false);
+  assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs: () => ({ status: 0, stdout: '1 /tmp/FakeAntigravity.app/Contents/MacOS/Antigravity' }) }), false);
+  const stdout = '1 /Applications/Antigravity.app/Contents/MacOS/Antigravity';
+  assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs: () => ({ status: 1, stdout }) }), false);
+  assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs: () => ({ status: null, error: new Error('timeout'), stdout }) }), false);
+});
+
+test('macOS desktop ancestor lookup checks the bundle identifier of a renamed app', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-mac-ancestor-'));
+  try {
+    const app = join(home, '自定义客户端.app');
+    mkdirSync(join(app, 'Contents'), { recursive: true });
+    const stdout = `1 ${app.replaceAll('\\', '/')}/Contents/MacOS/Antigravity`;
+    const runPs = () => ({ status: 0, stdout });
+    for (const [id, expected] of [['com.google.antigravity', true], ['com.other.app', false]]) {
+      writeFileSync(join(app, 'Contents', 'Info.plist'), `<key>CFBundleIdentifier</key><string>${id}</string>`);
+      assert.equal(hasMacDesktopAncestor({ parentPid: 10, runPs }), expected);
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test('scheduleRelaunchWithDebugPort reads saved proxy settings across platforms without creating shortcuts', () => {
@@ -952,7 +1492,8 @@ test('parseFileUriAnchor, discoverOpenWithApps, and openFileWithApp detect insta
       env: {}
     });
     assert.equal(copyLiteral.path, literalColonFile);
-    assert.equal(copyCalls[0].env.AGY_CLIPBOARD_PATH, literalColonFile);
+    assert.equal(copyCalls[0].args.at(-1), literalColonFile);
+    assert.deepEqual(copyCalls[0].env, {});
 
     await openFileWithApp(uriWithLine, 'kitty', {
       platform: 'linux',
@@ -1119,7 +1660,7 @@ test('relaunch scripts escalate lingering POSIX processes to SIGKILL, resolve Li
     assert.equal(linSpawned[0].opts.env.AGY_RELAUNCH_REAL, realpathSync(realExe));
     const linScript = linSpawned[0].args[1];
     assert.ok(linScript.includes('index($0, " --type=") == 0 && index($0, " --import=") == 0'));
-    assert.ok(linScript.includes('kill -KILL $rem_pids'));
+    assert.ok(linScript.includes('kill -KILL $remaining'));
     assert.ok(linScript.includes('if [ -n "$AGY_POWERTOOLS_PROXY_SPEC" ]; then unset HTTP_PROXY'));
     assert.ok(linScript.includes('unset AGY_RELAUNCH_TARGET AGY_RELAUNCH_REAL'));
     if (process.platform !== 'win32') {
@@ -1141,9 +1682,9 @@ test('relaunch scripts escalate lingering POSIX processes to SIGKILL, resolve Li
     });
     const macScript = macSpawned[0].args[1];
     assert.ok(macScript.includes('kill -TERM $main_pids'));
-    assert.ok(macScript.includes('kill -TERM $pids'));
-    assert.ok(macScript.includes('kill -KILL $pids'));
-    assert.ok(macScript.includes('$AGY_RELAUNCH_TARGET/Contents/'));
+    assert.ok(macScript.includes('kill -TERM $remaining'));
+    assert.ok(macScript.includes('kill -KILL $remaining'));
+    assert.ok(macScript.includes('"/Contents/"'));
     assert.ok(!macScript.includes('/usr/bin/open -n'));
     assert.ok(macScript.includes('if [ -n "$AGY_POWERTOOLS_PROXY_SPEC" ]; then unset HTTP_PROXY'));
     if (process.platform !== 'win32') {
@@ -2367,6 +2908,50 @@ test('Issue #141: proxy auto-relaunch circuit breaker self-heals from legacy dea
   }
 });
 
+test('macOS resolvers identify renamed apps by bundle identifier and skip nested Frameworks apps', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-mac-renamed-'));
+  try {
+    const plist = '<key>CFBundleIdentifier</key>\n<string>com.google.antigravity</string>';
+    for (const name of ['CustomClient.app', '自定义客户端.app']) {
+      const app = join(home, name);
+      const helper = join(app, 'Contents', 'Frameworks', 'Antigravity Helper.app');
+      const plugin = join(app, 'Contents', 'Frameworks', 'Plugin.app');
+      for (const bundle of [app, helper, plugin]) {
+        mkdirSync(join(bundle, 'Contents'), { recursive: true });
+        writeFileSync(join(bundle, 'Contents', 'Info.plist'), plist);
+      }
+      const agent = join(app, 'Contents', 'Resources', 'bin', 'language_server');
+      for (const seed of [
+        { env: { ANTIGRAVITY_AGENTAPI_EXE: agent }, execPath: '' },
+        { env: {}, execPath: join(helper, 'Contents', 'MacOS', 'Antigravity Helper') },
+        { env: {}, execPath: join(plugin, 'Contents', 'MacOS', 'Plugin') }
+      ]) {
+        assert.equal(resolveMacSourceApp({ home, sandbox: true, ...seed }), app);
+        assert.equal(resolveAntigravityExecutable({ platform: 'darwin', home, ...seed }), app);
+      }
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('macOS resolvers reject renamed apps with a missing or unrelated bundle identifier', () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-mac-unrelated-'));
+  try {
+    const app = join(home, 'CustomClient.app');
+    mkdirSync(join(app, 'Contents'), { recursive: true });
+    const execPath = join(app, 'Contents', 'MacOS', 'Antigravity');
+    const exists = candidate => candidate === app;
+    for (const id of ['', 'com.other.app', 'com.google.antigravity.beta']) {
+      if (id) writeFileSync(join(app, 'Contents', 'Info.plist'), `<key>CFBundleIdentifier</key><string>${id}</string>`);
+      assert.equal(resolveMacSourceApp({ home, sandbox: true, env: {}, execPath }), '');
+      assert.equal(resolveAntigravityExecutable({ platform: 'darwin', home, env: {}, execPath, exists }), '');
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('Issue #157 & PR #158: resolveMacSourceApp and resolveAntigravityExecutable skip real on-disk Electron Helper and Frameworks bundles', () => {
   const home = mkdtempSync(join(tmpdir(), 'agy-mac-helper-disk-'));
   try {
@@ -2614,6 +3199,260 @@ test('Windows relaunch uses clean non-VBS explorer-cmd -> node-worker chain with
     assert.equal(blockedRes.reason, 'relaunch-blocked');
     assert.equal(blockedSpawns.length, 2);
     assert.equal(existsSync(blockedSched.jobPath), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('openLocalFile and openFileWithApp sanitize Electron and Antigravity env vars (#394)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-open-env-'));
+  try {
+    const file = join(root, 'notes.md');
+    const vsCodeDir = join(root, 'Programs', 'Microsoft VS Code');
+    mkdirSync(vsCodeDir, { recursive: true });
+    const editor = join(vsCodeDir, 'Code.exe');
+    writeFileSync(file, '# hello\n');
+    writeFileSync(editor, '');
+    const dirtyEnv = {
+      PATH: root,
+      USER_KEEP: '1',
+      ELECTRON_RUN_AS_NODE: '1',
+      NODE_OPTIONS: '--max-old-space-size=4096',
+      ANTIGRAVITY_CSRF_TOKEN: 'secret-token',
+      ANTIGRAVITY_SIDECAR_TOKEN: 'sidecar-secret',
+      AGY_POWERTOOLS_VERSION: '2.20.0'
+    };
+
+    const seen = [];
+    await openLocalFile(pathToFileURL(file).href, {
+      platform: 'win32',
+      env: dirtyEnv,
+      exists: p => p === file,
+      stat: () => ({ isDirectory: () => false }),
+      spawnProcess(cmd, args, opts) { seen.push({ cmd, args, env: opts.env }); }
+    });
+    await openFileWithApp(pathToFileURL(file).href, 'vscode', {
+      home: root,
+      platform: 'win32',
+      env: { ...dirtyEnv, LOCALAPPDATA: root },
+      exists: p => p === file || p === editor,
+      spawnProcess(cmd, args, opts) { seen.push({ cmd, args, env: opts.env }); }
+    });
+    assert.equal(seen.length, 2);
+    for (const call of seen) {
+      assert.equal(call.env.USER_KEEP, '1');
+      assert.equal(call.env.ELECTRON_RUN_AS_NODE, undefined);
+      assert.equal(call.env.NODE_OPTIONS, undefined);
+      assert.equal(call.env.ANTIGRAVITY_CSRF_TOKEN, undefined);
+      assert.equal(call.env.ANTIGRAVITY_SIDECAR_TOKEN, undefined);
+      assert.equal(call.env.AGY_POWERTOOLS_VERSION, undefined);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('openFileWithApp never asks Windows to hide the window of the app it opens (#927)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-open-visible-'));
+  try {
+    const file = join(root, 'notes.md');
+    const editorExe = join(root, 'Programs', 'Microsoft VS Code', 'Code.exe');
+    const editorCmd = join(root, 'bin', 'cursor.cmd');
+    const terminal = join(root, 'Microsoft', 'WindowsApps', 'wt.exe');
+    writeFileSync(file, '# hello\n');
+
+    const seen = [];
+    for (const appId of ['vscode', 'cursor', 'terminal']) {
+      await openFileWithApp(pathToFileURL(file).href, appId, {
+        home: root,
+        platform: 'win32',
+        env: { LOCALAPPDATA: root, PATH: join(root, 'bin'), ComSpec: 'cmd.exe' },
+        exists: p => [file, editorExe, editorCmd, terminal].includes(p),
+        readdir: () => [],
+        spawnProcess(command, args, options) { seen.push({ command, detached: options.detached, windowsHide: options.windowsHide }); }
+      });
+    }
+    // A hidden start makes the first window of a GUI editor invisible. The .cmd fallback needs
+    // detached: true so that cmd.exe gets no console window of its own.
+    assert.deepEqual(seen, [
+      { command: editorExe, detached: true, windowsHide: false },
+      { command: 'cmd.exe', detached: true, windowsHide: false },
+      { command: terminal, detached: true, windowsHide: false }
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Issues #444 & #453: inspector sidecar timestamps status logs and skips launcher healing when enabled is false', () => {
+  const mainSrc = readFileSync(join(process.cwd(), 'sidecars', 'inspector', 'main.mjs'), 'utf8');
+  assert.match(mainSrc, /onStatus:\s*message\s*=>\s*console\.log\(`\[\$\{new Date\(\)\.toISOString\(\)\}\] \$\{message\}`\)/);
+  assert.match(mainSrc, /const run = \(\) => \{\s*if \(settings\.get\(\)\.enabled === false\) return;/);
+  assert.match(mainSrc, /onMissingDebugPort\(\) \{\s*if \(remoteSsh \|\| everConnectedDebugPort\) return;\s*const current = settings\.get\(\);\s*if \(current\.enabled === false\) return;\s*missingPortPolls\+\+;\s*scheduleHealLaunchers\(\);/);
+});
+
+test('WSL reveal opens the folder of a file with Explorer and selects it on Windows drives (Issue #929)', async () => {
+  const calls = [];
+  const options = {
+    action: 'reveal', platform: 'linux', env: { WSL_DISTRO_NAME: 'Ubuntu', PATH: '/untrusted' },
+    readProcMounts: () => 'C: /win/c drvfs rw 0 0',
+    exists: path => !path.endsWith(':12:3'), stat: path => ({ isDirectory: () => path.endsWith('/docs') }),
+    runSpawn: () => ({ status: 1 }),
+    spawnProcess(command, args, opts) {
+      calls.push([command, args, opts.shell]);
+      const child = new EventEmitter();
+      child.unref = () => {};
+      queueMicrotask(() => child.emit('spawn'));
+      return child;
+    }
+  };
+  const unc = String.raw`\\wsl.localhost\Ubuntu\home\dev\资料 #50%.txt`;
+  const result = await openLocalFile('file:///home/dev/资料%20%2350%25.txt:12:3', {
+    ...options, runSpawn: () => ({ status: 0, stdout: unc })
+  });
+  assert.equal(result.path, '/home/dev/资料 #50%.txt');
+  await openLocalFile('file:///mnt/d/a%20b.txt#L42', options);
+  await openLocalFile('file:///win/c/docs', options);
+  await openLocalFile('file:///mnt/d', options);
+  await openLocalFile('file:///mnt/d/资料/r&d.txt', options);
+  // Without ASCII whitespace WSL would leave these unquoted and Explorer would split them.
+  await openLocalFile('file:///mnt/d/a,b/x=　y.txt', options);
+  await openLocalFile('file:///mnt/d/a,%20b.txt', options);
+  await openLocalFile('file:///mnt/d/a,b/docs', options);
+  for (const path of [String.raw`\\wsl.localhost\Ubuntu\srv\a,b\c.txt`, String.raw`\\wsl.localhost\Ubuntu\c.txt`]) {
+    await openLocalFile('file:///srv/c.txt', { ...options, runSpawn: () => ({ status: 0, stdout: path }) });
+  }
+  assert.deepEqual(calls, [
+    [String.raw`\\wsl.localhost\Ubuntu\home\dev`],
+    ['/select,', 'D:\\a b.txt'],
+    ['C:\\docs'],
+    ['D:\\'],
+    ['/select,', 'D:\\资料\\r&d.txt'],
+    ['/select,', 'D:\\a,b\\x=　y.txt '],
+    ['/select,', 'D:\\a, b.txt'],
+    ['D:\\a,b\\docs '],
+    [String.raw`\\wsl.localhost\Ubuntu\srv\a,b `],
+    ['\\\\wsl.localhost\\Ubuntu\\']
+  ].map(args => ['/win/c/Windows/explorer.exe', args, undefined]));
+  await assert.rejects(openLocalFile('file:///home/dev/a', options), /wslpath/);
+  await assert.rejects(openLocalFile('file:///mnt/d/a', { ...options, exists: p => !p.endsWith('.exe') }), /explorer.exe/);
+  await assert.rejects(openLocalFile('file:///mnt/d/a', { ...options, spawnProcess() {
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('error', new Error('EACCES')));
+    return child;
+  } }), /WSL.*EACCES/);
+});
+
+test('resolveLaunchProxy preserves password-only proxy auth and >480-char bypass parity with inspectProxyRuntime', () => {
+  for (const proxyUrl of ['http://:secret-token@127.0.0.1:7890', 'socks5h://:clash-pass@127.0.0.1:7897']) {
+    const settings = {
+      proxyEnabled: true,
+      proxyUrl,
+      proxyBypass: 'localhost,127.0.0.1,::1,internal.corp',
+      proxyForceHttp1: false
+    };
+    const launch = resolveLaunchProxy({
+      proxy: {
+        enabled: settings.proxyEnabled,
+        url: settings.proxyUrl,
+        bypass: settings.proxyBypass,
+        forceHttp1: settings.proxyForceHttp1
+      }
+    });
+    assert.equal(launch.enabled, true);
+    assert.equal(launch.url, proxyUrl);
+    const runtimeEnv = {
+      AGY_POWERTOOLS_PROXY_SPEC: launch.specKey,
+      HTTP_PROXY: launch.url,
+      HTTPS_PROXY: launch.url,
+      ALL_PROXY: launch.url,
+      NO_PROXY: launch.bypass
+    };
+    const inspected = inspectProxyRuntime(settings, runtimeEnv);
+    assert.equal(inspected.mismatch, false);
+    assert.equal(inspected.reason, 'active');
+  }
+
+  // Over-480-char bypass falls back identically to DEFAULT_PROXY_BYPASS instead of diverging on truncation
+  const hugeBypass = Array.from({ length: 40 }, (_, i) => `host-${i}.internal.corp.example`).join(',');
+  assert.ok(hugeBypass.length > 480);
+  const settingsHuge = {
+    proxyEnabled: true,
+    proxyUrl: 'http://127.0.0.1:7890',
+    proxyBypass: hugeBypass,
+    proxyForceHttp1: true
+  };
+  const launchHuge = resolveLaunchProxy({
+    proxy: {
+      enabled: true,
+      url: settingsHuge.proxyUrl,
+      bypass: settingsHuge.proxyBypass,
+      forceHttp1: true
+    }
+  });
+  const inspectedHuge = inspectProxyRuntime(settingsHuge, {
+    AGY_POWERTOOLS_PROXY_SPEC: launchHuge.specKey,
+    HTTPS_PROXY: launchHuge.url,
+    NO_PROXY: launchHuge.bypass,
+    GODEBUG: 'http2client=0'
+  });
+  assert.equal(inspectedHuge.mismatch, false);
+  assert.equal(inspectedHuge.reason, 'active');
+
+  // End-to-end scheduleRelaunchWithDebugPort preserves password-only auth across Linux/macOS env & Windows relaunch-job.json
+  const root = mkdtempSync(join(tmpdir(), 'agy-pw-only-relaunch-'));
+  try {
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir, { recursive: true });
+    const linuxExe = join(root, 'antigravity-app');
+    writeFileSync(linuxExe, '#!/bin/sh\n', { mode: 0o755 });
+    const winDir = join(root, 'Programs', 'antigravity');
+    mkdirSync(winDir, { recursive: true });
+    writeFileSync(join(winDir, 'Antigravity.exe'), 'MZ', { mode: 0o755 });
+
+    const savedSettings = {
+      proxyEnabled: true,
+      proxyUrl: 'http://:secret-token@127.0.0.1:7890',
+      proxyBypass: 'localhost,127.0.0.1,::1',
+      proxyForceHttp1: false
+    };
+    writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(savedSettings), 'utf8');
+
+    let linuxSpawnEnv = null;
+    // The variable names the bundled server, and the app is found from there. CI has no installed app to fall back on.
+    const linuxEnv = { ANTIGRAVITY_AGENTAPI_EXE: join(root, 'resources', 'bin', 'language_server') };
+    assert.equal(resolveAntigravityExecutable({ platform: 'linux', env: linuxEnv, home: root, execPath: '', wsl: false }), linuxExe);
+    scheduleRelaunchWithDebugPort({
+      home: root,
+      dataDir,
+      platform: 'linux',
+      wsl: false,
+      env: linuxEnv,
+      spawnProcess(_cmd, _args, opts) { linuxSpawnEnv = opts.env; return { unref() {} }; }
+    });
+    assert.equal(linuxSpawnEnv.AGY_PROXY_URL, 'http://:secret-token@127.0.0.1:7890');
+    assert.equal(
+      inspectProxyRuntime(savedSettings, {
+        HTTPS_PROXY: linuxSpawnEnv.AGY_PROXY_URL,
+        NO_PROXY: linuxSpawnEnv.AGY_PROXY_BYPASS,
+        AGY_POWERTOOLS_PROXY_SPEC: linuxSpawnEnv.AGY_PROXY_SPEC
+      }).reason,
+      'active'
+    );
+
+    const winRes = scheduleRelaunchWithDebugPort({
+      home: root,
+      dataDir,
+      platform: 'win32',
+      useExplorerCmd: false,
+      env: { LOCALAPPDATA: root },
+      spawnProcess() { return { unref() {} }; }
+    });
+    const winJob = JSON.parse(readFileSync(winRes.jobPath, 'utf8'));
+    assert.deepEqual(validateRelaunchJob(winJob, { jobPath: winRes.jobPath, allowAnyTargetForTest: true }), { valid: true });
+    assert.equal(winJob.proxyEnv.HTTPS_PROXY, 'http://:secret-token@127.0.0.1:7890');
+    assert.equal(inspectProxyRuntime(savedSettings, winJob.proxyEnv).mismatch, false);
+    assert.equal(inspectProxyRuntime(savedSettings, winJob.proxyEnv).reason, 'active');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

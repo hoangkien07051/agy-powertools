@@ -8,7 +8,14 @@ import { join } from 'node:path';
 import {
   appendWslEnv,
   createWslCdpBridge,
+  hasLinuxDesktopAncestor,
+  isWindowsHostedWsl,
   isWslEnvironment,
+  parseWslDriveMounts,
+  resolveWindowsEnvVar,
+  resolveWslWindowsAppData,
+  resolveWslWindowsNodeRuntime,
+  resolveWslWindowsSystemExe,
   rewriteCdpWebSocketUrl,
   windowsPathToWsl,
   wslDistroName,
@@ -58,6 +65,23 @@ test('WSL2 environment detection, WSLENV merging, path conversion, and CDP URL r
     rewriteCdpWebSocketUrl('ws://127.0.0.1:9999/devtools/page/ABC', 51234, 49001),
     'ws://127.0.0.1:9999/devtools/page/ABC'
   );
+});
+
+test('Issue #897: the Linux client running inside WSL is told apart from the Windows client backend', () => {
+  const tree = { 40: ['node', 30], 30: ['language_server', 20], 20: ['antigravity', 10], 10: ['init', 1] };
+  const probe = (procs, parentPid = 40) => hasLinuxDesktopAncestor({
+    parentPid,
+    readLink: path => `/opt/Antigravity/${procs[path.split('/')[2]][0]}`,
+    readFile: path => `Name:\tx\nPPid:\t${procs[path.split('/')[2]][1]}\n`
+  });
+  assert.equal(probe(tree), true);
+  assert.equal(probe({ ...tree, 20: ['sh', 10] }), false);
+  assert.equal(hasLinuxDesktopAncestor({ parentPid: 40, readLink() { throw Error('denied'); }, readFile: path => path.endsWith('comm') ? 'antigravity\n' : '' }), true);
+  assert.equal(hasLinuxDesktopAncestor({ parentPid: 40, readLink() { throw Error('gone'); }, readFile() { throw Error('gone'); } }), false);
+  const env = { WSL_DISTRO_NAME: 'Ubuntu-24.04', DISPLAY: ':0' };
+  assert.equal(isWindowsHostedWsl({ platform: 'linux', env, desktopAncestor: () => true }), false);
+  assert.equal(isWindowsHostedWsl({ platform: 'linux', env, desktopAncestor: () => false }), true);
+  assert.equal(isWindowsHostedWsl({ platform: 'win32', env, desktopAncestor: () => false }), false);
 });
 
 test('devToolsPortFile resolves Windows AppData path in WSL2 while preserving explicit overrides', () => {
@@ -130,6 +154,43 @@ test('createWslCdpBridge multiplexes HTTP and concurrent TCP streams over stdio 
     await new Promise(resolve => httpServer.close(resolve));
     await new Promise(resolve => echoServer.close(resolve));
   }
+});
+
+test('WSL2 restores wrapped unified tokens and reverts slot and flag on scope failure', t => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-wsl-rollback-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const legacy = join(home, '.gemini', 'jetski-standalone-oauth-token');
+  const scope = join(home, '.config', 'antigravity', 'credential-user-scope');
+  const unified = `${legacy}-unified`;
+  const flag = `${unified}-session`;
+  mkdirSync(join(home, '.gemini'));
+  mkdirSync(join(home, '.config', 'antigravity'), { recursive: true });
+  writeFileSync(legacy, 'original');
+  writeFileSync(unified, 'prior');
+  writeFileSync(scope, 'old-scope');
+  const wrapped = `go-keyring-base64:${Buffer.from('{"unified":true,"id_token_email":"new@example.com"}').toString('base64')}`;
+  const data = Buffer.from(JSON.stringify({ v: 1, token: Buffer.from(wrapped).toString('base64'), scope: Buffer.from('next').toString('base64') })).toString('base64');
+  let fail = scope;
+  const vault = createCredentialVault({ platform: 'linux', home, env: {}, wsl: true, wslDistro: 'Ubuntu',
+    runSpawn() { return { status: 0, stdout: JSON.stringify({ ok: true, exists: true, data }) }; },
+    writeSecure(path, buf) {
+      if (path === fail) throw new Error('injected write failure');
+      writeFileSync(path, buf);
+    }
+  });
+  for (fail of [scope, flag]) {
+    assert.equal(vault.restoreToActive('new').rolledBack, true);
+    assert.equal(readFileSync(legacy, 'utf8'), 'original');
+    assert.equal(readFileSync(unified, 'utf8'), 'prior');
+    assert.equal(readFileSync(scope, 'utf8'), 'old-scope');
+    assert.equal(existsSync(flag), false);
+  }
+  fail = '';
+  assert.equal(vault.restoreToActive('new').ok, true);
+  assert.equal(readFileSync(unified, 'utf8'), wrapped);
+  assert.equal(readFileSync(scope, 'utf8'), 'next');
+  assert.equal(existsSync(flag), true);
+  assert.equal(existsSync(legacy), false);
 });
 
 test('WSL2 hybrid credential vault pairs file active state with isolated Windows Credential Manager backup slots', () => {
@@ -275,6 +336,11 @@ test('launcher delegates Windows shortcuts and relaunch properly in WSL2 without
   const dir = mkdtempSync(join(tmpdir(), 'agy-wsl-launcher-'));
   try {
     assert.equal(isRemoteSshEnvironment({ platform: 'linux', env: { WSL_DISTRO_NAME: 'Ubuntu-24.04', ANTIGRAVITY_VSCODE_HOST: '1' }, wsl: true }), false);
+    // Issue #897: another computer connected to this WSL over SSH must not attach to the Windows window.
+    const sshIntoWsl = { WSL_DISTRO_NAME: 'Ubuntu-24.04', ANTIGRAVITY_VSCODE_HOST: '1', SSH_CONNECTION: '10.0.0.2 50000 10.0.0.3 22' };
+    assert.equal(isRemoteSshEnvironment({ platform: 'linux', env: sshIntoWsl }), true);
+    assert.equal(isRemoteSshEnvironment({ platform: 'linux', env: sshIntoWsl, wsl: true }), true);
+    assert.equal(isRemoteSshEnvironment({ platform: 'linux', env: { ...sshIntoWsl, WAYLAND_DISPLAY: 'wayland-0' } }), false);
 
     const psScripts = [];
     const cfg = configureLaunchers({
@@ -497,6 +563,9 @@ test('startNativeIntegration falls back to WSL2 CDP bridge when direct loopback 
   let bridgeClosed = false;
   let connectedEndpoint = '';
   let discoverOpts = null;
+  const bundleSource = 'ab😀cd';
+  const bundleCalls = [];
+  let releasedObjectId = '';
   const stop = startNativeIntegration({
     parseSessionData: () => ({ conversationId: 'conv-wsl', turns: [], requests: [] }),
     portFile,
@@ -517,9 +586,30 @@ test('startNativeIntegration falls back to WSL2 CDP bridge when direct loopback 
       return {
         socket: { addEventListener() {}, close() {} },
         onEvent() {},
-        async send(method) {
+        async send(method, params = {}) {
           if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f1' } } };
-          if (method === 'Runtime.evaluate') return { result: { value: { ua: 'Antigravity/2.34.0', isHub: true, sshKind: '', sshHost: '', title: 'Main - Antigravity' } } };
+          if (method === 'Runtime.evaluate' && params.expression?.includes('const isHub=')) {
+            return { result: { value: { ua: 'Antigravity/2.34.0', isHub: true, sshKind: '', sshHost: '', title: 'Main - Antigravity' } } };
+          }
+          if (method === 'Runtime.evaluate' && params.expression?.startsWith('fetch(')) {
+            bundleCalls.push({ method, returnByValue: params.returnByValue, expression: params.expression });
+            return params.returnByValue
+              ? { result: { value: { status: 200, source: bundleSource, headers: {} } } }
+              : { result: { objectId: 'wsl-bundle-object' } };
+          }
+          if (method === 'Runtime.callFunctionOn') {
+            const argumentValues = (params.arguments || []).map(arg => arg.value);
+            bundleCalls.push({ method, objectId: params.objectId, argumentValues });
+            if (!params.arguments) return { result: { value: { status: 200, headers: { etag: '"wsl"' }, length: bundleSource.length } } };
+            const [start, end] = argumentValues;
+            return { result: { value: bundleSource.slice(start, end) } };
+          }
+          if (method === 'Runtime.releaseObject') {
+            bundleCalls.push({ method, objectId: params.objectId });
+            releasedObjectId = params.objectId;
+            return {};
+          }
+          if (method === 'Runtime.evaluate') return { result: { value: true } };
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: 's1' };
           return {};
         }
@@ -535,6 +625,16 @@ test('startNativeIntegration falls back to WSL2 CDP bridge when direct loopback 
     await stop.ready;
     assert.equal(connectedEndpoint, `ws://127.0.0.1:${bridgeLocalPort}/devtools/page/win-hub-1`);
     assert.equal(discoverOpts?.preferFallback, true);
+    const bundle = await discoverOpts.fallbackFetch('https://127.0.0.1:41234', { 'If-None-Match': '"wsl"' });
+    assert.deepEqual(bundle, { status: 200, headers: { etag: '"wsl"' }, source: bundleSource });
+    const fetchCall = bundleCalls.find(call => call.method === 'Runtime.evaluate');
+    assert.equal(fetchCall?.returnByValue, false);
+    assert.ok(fetchCall.expression.includes('"mode":"same-origin"'));
+    assert.ok(fetchCall.expression.includes('"redirect":"error"'));
+    assert.ok(fetchCall.expression.includes('If-None-Match'));
+    assert.ok(bundleCalls.some(call => call.method === 'Runtime.callFunctionOn' && call.argumentValues.length === 0));
+    assert.ok(bundleCalls.some(call => call.method === 'Runtime.callFunctionOn' && call.argumentValues.length === 2));
+    assert.equal(releasedObjectId, 'wsl-bundle-object');
   } finally {
     await stop();
     await new Promise(resolve => dummyServer.close(resolve));
@@ -559,4 +659,179 @@ test('pruneStaleRuntimeRecords removes dead PID runtime JSON files while keeping
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Issue #518: WSL2 with appendWindowsPath = false resolves cmd.exe, where.exe, powershell.exe, custom drive mounts, and DevToolsActivePort fallback', () => {
+  const linuxOnlyEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', WSL_DISTRO_NAME: 'Ubuntu-24.04' };
+  const customMounts = [
+    'none / ext4 rw 0 0',
+    'drvfs /win/c 9p rw,noatime,aname=drvfs;path=C:\\134;uid=1000 0 0',
+    'D:\\134 /win/d drvfs rw 0 0'
+  ].join('\n');
+
+  const mounts = parseWslDriveMounts(customMounts);
+  assert.equal(mounts.get('c'), '/win/c');
+  assert.equal(mounts.get('d'), '/win/d');
+
+  const present = new Set([
+    '/win/c/Windows/System32',
+    '/win/c/Windows/System32/cmd.exe',
+    '/win/c/Windows/System32/where.exe',
+    '/win/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+    '/win/c/Program Files/nodejs/node.exe',
+    '/win/c/Users/Alice/AppData/Roaming/Antigravity/DevToolsActivePort'
+  ]);
+  const fakeExists = p => present.has(p);
+
+  assert.equal(
+    resolveWslWindowsSystemExe('cmd.exe', { env: linuxOnlyEnv, exists: fakeExists, readProcMounts: () => customMounts }),
+    '/win/c/Windows/System32/cmd.exe'
+  );
+  assert.equal(
+    resolveWslWindowsSystemExe('powershell.exe', { env: linuxOnlyEnv, exists: fakeExists, readProcMounts: () => customMounts }),
+    '/win/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe'
+  );
+
+  // resolveWindowsEnvVar uses absolute cmd.exe path when cmd.exe is missing from PATH
+  const spawned = [];
+  const appDataWin = resolveWindowsEnvVar('APPDATA', {
+    env: linuxOnlyEnv,
+    exists: fakeExists,
+    readProcMounts: () => customMounts,
+    runSpawn: (cmd, args) => {
+      spawned.push({ cmd, args });
+      if (cmd === '/win/c/Windows/System32/cmd.exe') return { status: 0, stdout: 'C:\\Users\\Alice\\AppData\\Roaming\r\n' };
+      return { error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), status: null, stdout: '' };
+    }
+  });
+  assert.equal(appDataWin, 'C:\\Users\\Alice\\AppData\\Roaming');
+  assert.equal(spawned[0].cmd, '/win/c/Windows/System32/cmd.exe');
+
+  // windowsPathToWsl / wslPathToWindows honor custom automount root when wslpath fails
+  assert.equal(
+    windowsPathToWsl('C:\\Users\\Alice\\AppData\\Roaming', {
+      runSpawn: () => ({ status: 1, stdout: '' }),
+      readProcMounts: () => customMounts
+    }),
+    '/win/c/Users/Alice/AppData/Roaming'
+  );
+  assert.equal(
+    wslPathToWindows('/win/d/work/relaunch.mjs', {
+      runSpawn: () => ({ status: 1, stdout: '' }),
+      readProcMounts: () => customMounts
+    }),
+    'D:\\work\\relaunch.mjs'
+  );
+
+  // Full AppData resolution via fallback /win/c/Windows/System32/cmd.exe
+  const appDataPosix = resolveWslWindowsAppData({
+    env: linuxOnlyEnv,
+    exists: fakeExists,
+    readProcMounts: () => customMounts,
+    runSpawn: cmd => {
+      if (cmd === '/win/c/Windows/System32/cmd.exe') return { status: 0, stdout: 'C:\\Users\\Alice\\AppData\\Roaming\r\n' };
+      return { status: 1, stdout: '' };
+    }
+  });
+  assert.equal(appDataPosix, '/win/c/Users/Alice/AppData/Roaming');
+
+  // Filesystem scan fallback when interop fails completely (unique Antigravity DevToolsActivePort user)
+  const scannedPosix = resolveWslWindowsAppData({
+    env: linuxOnlyEnv,
+    exists: fakeExists,
+    readDir: dir => (dir === '/win/c/Users' ? ['Default', 'Public', 'Alice', 'Bob'] : []),
+    readProcMounts: () => customMounts,
+    runSpawn: () => ({ error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), status: null, stdout: '' })
+  });
+  assert.equal(scannedPosix, '/win/c/Users/Alice/AppData/Roaming');
+
+  // Ambiguous multi-user scan refuses to guess
+  const multiExists = p => fakeExists(p) || p === '/win/c/Users/Bob/AppData/Roaming/Antigravity/DevToolsActivePort';
+  const ambiguousPosix = resolveWslWindowsAppData({
+    env: linuxOnlyEnv,
+    exists: multiExists,
+    readDir: dir => (dir === '/win/c/Users' ? ['Alice', 'Bob'] : []),
+    readProcMounts: () => customMounts,
+    runSpawn: () => ({ error: Object.assign(new Error('ENOENT'), { code: 'ENOENT' }), status: null, stdout: '' })
+  });
+  assert.equal(ambiguousPosix, '');
+
+  // Node runtime resolution falls back cleanly to Program Files/nodejs/node.exe when where.exe returns nothing
+  const nodeRt = resolveWslWindowsNodeRuntime({
+    env: linuxOnlyEnv,
+    exists: fakeExists,
+    readDir: dir => (dir === '/win/c/Users' ? ['Alice'] : []),
+    readProcMounts: () => customMounts,
+    runSpawn: cmd => {
+      if (cmd === '/win/c/Windows/System32/where.exe') return { status: 1, stdout: '' };
+      return { status: 1, stdout: '' };
+    }
+  });
+  assert.equal(nodeRt.command, '/win/c/Program Files/nodejs/node.exe');
+});
+
+test('WSL2: resolveWindowsEnvVar uses cmd.exe /u with utf16le encoding for non-ASCII usernames', () => {
+  const linuxOnlyEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', WSL_DISTRO_NAME: 'Ubuntu-24.04' };
+  const customMounts = [
+    'none / ext4 rw 0 0',
+    'drvfs /mnt/c 9p rw,noatime,aname=drvfs;path=C:\\134;uid=1000 0 0'
+  ].join('\n');
+  const unicodeUserPath = 'C:\\Users\\测试用户\\AppData\\Roaming';
+  const expectedWslPath = '/mnt/c/Users/测试用户/AppData/Roaming';
+  const present = new Set([
+    '/mnt/c/Windows/System32',
+    '/mnt/c/Windows/System32/cmd.exe',
+    expectedWslPath,
+    `${expectedWslPath}/Antigravity/DevToolsActivePort`
+  ]);
+  const calls = [];
+  const resolvedWin = resolveWindowsEnvVar('APPDATA', {
+    env: linuxOnlyEnv,
+    exists: p => present.has(p),
+    readProcMounts: () => customMounts,
+    runSpawn: (cmd, args, opts) => {
+      calls.push({ cmd, args, encoding: opts?.encoding });
+      assert.ok(args.includes('/u'));
+      assert.equal(opts?.encoding, 'utf16le');
+      return { status: 0, stdout: `${unicodeUserPath}\r\n` };
+    }
+  });
+  assert.equal(resolvedWin, unicodeUserPath);
+  assert.equal(calls.length, 1);
+
+  // If converted path does not exist (e.g. garbled output), fall back to scanning Users/*/AppData/Roaming/Antigravity/DevToolsActivePort
+  const fallbackPosix = resolveWslWindowsAppData({
+    env: linuxOnlyEnv,
+    exists: p => present.has(p),
+    readDir: dir => (dir === '/mnt/c/Users' ? ['Default', 'Public', '测试用户'] : []),
+    readProcMounts: () => customMounts,
+    runSpawn: cmd => {
+      if (cmd.endsWith('cmd.exe')) return { status: 0, stdout: 'C:\\Users\\garbled\\AppData\\Roaming\r\n' };
+      return { status: 1, stdout: '' };
+    }
+  });
+  assert.equal(fallbackPosix, expectedWslPath);
+});
+
+test('WSL conversion preserves UNC names and distinguishes drive roots from unmapped Linux paths', () => {
+  const path = '/home/dev/资料 #50%.txt';
+  const unc = String.raw`\\wsl.localhost\Ubuntu\home\dev\资料 #50%.txt`;
+  const calls = [];
+  const runSpawn = (...args) => { calls.push(args); return { status: 0, stdout: `${unc}\n` }; };
+  assert.equal(wslPathToWindows(path, { runSpawn }), unc);
+  assert.deepEqual(calls[0].slice(0, 2), ['wslpath', ['-w', path]]);
+  const missing = { runSpawn: () => { throw new Error('ENOENT'); }, readProcMounts: () => '' };
+  assert.equal(wslPathToWindows(path, missing), '');
+  assert.equal(wslPathToWindows('/mnt/d', missing), 'D:\\');
+});
+
+test('parseWslDriveMounts ignores subdirectory 9p/drvfs mounts when locating drive roots', () => {
+  const mounts = [
+    'drvfs /work 9p rw,dirsync,noatime,aname=drvfs;path=C:\\Users\\alice\\work;uid=1000;gid=1000 0 0',
+    'drvfs /mnt/c 9p rw,dirsync,noatime,aname=drvfs;path=C:\\;uid=1000;gid=1000 0 0',
+    'drvfs /mnt/d 9p rw,dirsync,noatime,aname=drvfs;path=D:;uid=1000;gid=1000 0 0'
+  ].join('\n');
+  const drives = parseWslDriveMounts(mounts);
+  assert.equal(drives.get('c'), '/mnt/c');
+  assert.equal(drives.get('d'), '/mnt/d');
 });
